@@ -1,0 +1,260 @@
+"""
+AFS 2 - autonomous formal system, upgraded.
+
+Universe U : ONE set of ground terms. Rules, signatures, semantics, generators,
+             theorems and derivation records are all facts in U.
+Kernel     : fixed, domain-free multiset-rewrite engine. Its whole vocabulary:
+                 rule eat not plist flist sig sub why ill
+             It knows nothing of Ax Mut Del Gen Born Lt ... : what those
+             symbols DO is defined by rules inside U (and those rules can be
+             rewritten like any other).
+
+Round (pure set algebra, so rule order cannot matter):
+    firings  = all rule instances, computed on the snapshot U
+    U'       = (U - eaten) + asserted
+Only instances touching a fact that is new since the last round are
+re-evaluated (semi-naive), joined through head + per-argument-position indexes.
+Every asserted fact must be well-sorted w.r.t. the `sig` facts in U.
+"""
+import sys, time, hashlib
+
+# ---------------------------------------------------------------- terms
+# Every object is (head, *args). The only bare strings are variables ("?x")
+# and, inside `sig` declarations, names of heads and sorts.
+def T(h, *a): return (h, *a)
+def var(x): return isinstance(x, str) and x[:1] == "?"
+def unbound(p, b):
+    if var(p): return p not in b
+    return isinstance(p, tuple) and any(unbound(x, b) for x in p[1:])
+
+def match(p, t, b):
+    if var(p):
+        if p in b: return b if b[p] == t else None
+        return {**b, p: t}
+    if isinstance(p, tuple):
+        if not isinstance(t, tuple) or len(p) != len(t): return None
+        for x, y in zip(p, t):
+            b = match(x, y, b)
+            if b is None: return None
+        return b
+    return b if p == t else None
+
+def subst(p, b):
+    if var(p): return b.get(p, p)
+    if isinstance(p, tuple): return tuple(subst(x, b) for x in p)
+    return p
+
+
+# ---------------------------------------------------------------- kernel
+class Kernel:
+    def __init__(self, facts, semi=True):
+        self.U, self.h, self.hp = set(), {}, {}
+        self.semi, self.t, self.tries, self.events = semi, 0, 0, []
+        for f in facts: self._add(f)
+        self.delta = set(self.U); self._dh()
+
+    # storage + indexes (by head, and by head+position+argument)
+    def _add(self, f):
+        self.U.add(f); self.h.setdefault(f[0], set()).add(f)
+        for n in range(1, len(f)): self.hp.setdefault((f[0], n, f[n]), set()).add(f)
+    def _del(self, f):
+        self.U.discard(f); self.h[f[0]].discard(f)
+        for n in range(1, len(f)): self.hp[(f[0], n, f[n])].discard(f)
+    def _dh(self):
+        self.dh = {}
+        for f in self.delta: self.dh.setdefault(f[0], set()).add(f)
+
+    # well-sortedness, driven by `sig` / `sub` facts that live in U
+    def wf(self, t, want):
+        if var(t): return True
+        if not (isinstance(t, tuple) and t and isinstance(t[0], str)): return False
+        s = self.hp.get(("sig", 1, t[0]))
+        if not s: return False
+        _, _, args, res = next(iter(s))
+        if not (want == "Any" or res == want or ("sub", res, want) in self.U): return False
+        if args and args[-1].endswith("*"):
+            return all(self.wf(a, args[-1][:-1]) for a in t[1:])
+        return len(args) == len(t) - 1 and all(self.wf(a, w) for a, w in zip(t[1:], args))
+
+    def _cand(self, p, b):                       # most selective index available
+        best = self.h.get(p[0], ())
+        for n in range(1, len(p)):
+            if not unbound(p[n], b):
+                c = self.hp.get((p[0], n, subst(p[n], b)), ())
+                if len(c) < len(best): best = c
+        return best
+
+    def _join(self, pats, order, d, b, n):
+        if n == len(order): yield b; return
+        i = order[n]; p = pats[i]
+        cand = self.dh.get(p[0], ()) if i == d else self._cand(p, b)
+        for f in cand:
+            self.tries += 1
+            b2 = match(p, f, b)
+            if b2 is not None: yield from self._join(pats, order, d, b2, n + 1)
+
+    def _fire(self, r, E, A, W):
+        _, rid, prem, concl = r
+        pos, nots = [], []
+        for it in prem[1:]:
+            if it[0] == "not": nots.append(it[1])
+            elif it[0] == "eat": pos.append((True, it[1]))
+            else: pos.append((False, it))
+        pats = [p for _, p in pos]
+        if r in self.delta or not self.semi: runs = [None]       # new rule: full join
+        elif not pos: return
+        else: runs = range(len(pats))                             # semi-naive
+        seen = set()
+        for d in runs:
+            order = list(range(len(pats)))
+            if d is not None: order.remove(d); order.insert(0, d)
+            for b in self._join(pats, order, d, {}, 0):
+                key = tuple(sorted(b.items()))
+                if key in seen: continue
+                seen.add(key)
+                if any(any(match(q, f, b) is not None for f in self._cand(q, b)) for q in nots):
+                    continue
+                insts = ("flist", *[subst(p, b) for p in pats])
+                E.update(subst(p, b) for e, p in pos if e)
+                for c in concl[1:]:
+                    f = subst(c, b)
+                    if self.wf(f, "Fact"): A.add(f); W.add(("why", f, rid, insts))
+                    else: W.add(("ill", rid, f))                  # ill-sorted: rejected
+
+    def step(self):
+        self.t += 1
+        E, A, W = set(), set(), set()
+        for r in list(self.h.get("rule", ())): self._fire(r, E, A, W)
+        gone = {f for f in E if f in self.U}
+        for f in gone: self._del(f)
+        new = {f for f in A | W if f not in self.U}
+        for f in new: self._add(f)
+        self.delta = new if self.semi else set(self.U); self._dh()
+        rem = {f[1] for f in gone if f[0] == "rule"}
+        add = {f[1] for f in new if f[0] == "rule"}
+        ev = [("+rule " if i not in rem else "~rule ") + show(i) for i in sorted(add, key=repr)]
+        ev += ["-rule " + show(i) for i in sorted(rem - add, key=repr)]
+        ev += ["+gen " + show(f[1]) for f in sorted(new, key=repr) if f[0] == "alive"]
+        ev += ["REJECT " + show(f[2]) + " by " + show(f[1]) for f in sorted(new, key=repr) if f[0] == "ill"]
+        self.events = ev
+
+
+# ---------------------------------------------------------------- object theory (all inside U)
+Z = T("Z"); S = lambda n: T("S", n); G0 = T("G0")
+nat = lambda k: Z if k == 0 else S(nat(k - 1))
+E_ = lambda f: T("eat", f); N_ = lambda f: T("not", f)
+R = lambda i, prem, concl: T("rule", T(i), T("plist", *prem), T("flist", *concl))
+g, k, j, x, y, z, i, p, c, q, d = ("?" + s for s in "gkjxyzipcqd")
+ID = lambda n: T(n)
+
+SIG = [("Z", (), "Nat"), ("S", ("Nat",), "Nat"), ("G0", (), "Gen"), ("GS", ("Gen",), "Gen"),
+       ("sym", ("Gen", "Nat"), "Sym"), ("edge", ("Gen", "Nat"), "Id"),
+       ("born", ("Sym",), "Fact"), ("lt", ("Sym", "Sym"), "Fact"), ("lt2", ("Sym", "Sym"), "Fact"),
+       ("next", ("Gen", "Nat"), "Fact"), ("alive", ("Gen",), "Fact"), ("gen", ("Gen",), "Fact"),
+       ("ax", ("Id", "Prems", "Facts"), "Fact"), ("mut", ("Id", "Prems", "Facts"), "Fact"),
+       ("del", ("Id",), "Fact"), ("rule", ("Id", "Prems", "Facts"), "Fact"),
+       ("eat", ("Fact",), "Prem"), ("not", ("Fact",), "Prem"),
+       ("plist", ("Prem*",), "Prems"), ("flist", ("Fact*",), "Facts")]
+for n in "seed emit beh spawn trans evolve rogue sem_ax sem_mut sem_del sem_gen".split():
+    SIG.append((n, (), "Id"))
+
+def theory(extra=True):
+    rules = [
+        # --- semantics: what theorems DO, written as rules (so they are mutable) ---
+        R("sem_ax",  [E_(T("ax", i, p, c))], [T("rule", i, p, c)]),
+        R("sem_mut", [E_(T("mut", i, p, c)), E_(T("rule", i, q, d))], [T("rule", i, p, c)]),
+        R("sem_del", [E_(T("del", i)), E_(T("rule", i, q, d))], []),
+        R("sem_gen", [E_(T("gen", g)), N_(T("alive", g))], [T("alive", g), T("next", g, Z)]),
+        # --- autonomous notation generation ---
+        R("seed",  [], [T("gen", G0)]),
+        R("emit",  [E_(T("next", g, k)), T("alive", g)],
+                   [T("born", T("sym", g, k)), T("next", g, S(k))]),
+        # notation -> axiom
+        R("beh",   [T("born", T("sym", g, S(j)))],
+                   [T("ax", T("edge", g, j), T("plist"),
+                      T("flist", T("lt", T("sym", g, j), T("sym", g, S(j)))))]),
+        # generator -> generator
+        R("spawn", [T("born", T("sym", g, S(S(Z))))], [T("gen", T("GS", g))]),
+        # axiom -> theorem
+        R("trans", [T("lt", x, y), T("lt", y, z)], [T("lt", x, z)]),
+    ]
+    if extra:
+        n0, n3, n4 = T("sym", G0, Z), T("sym", G0, nat(3)), T("sym", G0, nat(4))
+        rules += [
+            # self-changing axiom: rewrites `trans` and itself
+            R("evolve", [T("lt", n0, n3)],
+              [T("mut", ID("trans"), T("plist", T("lt", x, y), T("lt", y, z)),
+                 T("flist", T("lt2", x, z))),
+               T("mut", ID("evolve"), T("plist", T("lt2", n0, n4)),
+                 T("flist", T("del", ID("sem_gen")), T("del", ID("evolve"))))]),
+            # ill-sorted on purpose: lt(Gen,Gen) -> the kernel must reject it
+            R("rogue", [T("alive", g)], [T("lt", g, g)]),
+        ]
+    return rules
+
+def build(extra=True, semi=True):
+    facts = [("sig", n, a, r) for n, a, r in SIG] + [("sub", "Fact", "Prem")]
+    rules = theory(extra)
+    K = Kernel(facts + rules, semi)
+    assert all(K.wf(r, "Fact") for r in rules), "ill-sorted rule in theory"
+    return K
+
+
+# ---------------------------------------------------------------- display only
+def num(t, s="S", z="Z"):
+    n = 0
+    while isinstance(t, tuple) and t[0] == s: n += 1; t = t[1]
+    return n if t == (z,) else None
+
+def show(t):
+    if not isinstance(t, tuple): return str(t)
+    n = num(t)
+    if n is not None: return str(n)
+    n = num(t, "GS", "G0")
+    if n is not None: return f"G{n}"
+    if t[0] == "sym": return f"n[{show(t[1])}.{show(t[2])}]"
+    if len(t) == 1: return t[0]
+    return t[0] + "(" + ",".join(show(a) for a in t[1:]) + ")"
+
+def proof(K, f, depth=0):
+    ws = sorted(K.hp.get(("why", 1, f), ()), key=repr)
+    by = show(ws[0][2]) if ws else "?"
+    extra = f" (+{len(ws)-1} more derivations)" if len(ws) > 1 else ""
+    print("  " * depth + f"{show(f)}   <= {by}{extra}")
+    if ws:
+        for sub in ws[0][3][1:]: proof(K, sub, depth + 1)
+
+def digest(K):
+    return hashlib.sha256("\n".join(sorted(map(repr, K.U))).encode()).hexdigest()[:12]
+
+def count(K, h): return len(K.h.get(h, ()))
+
+
+# ---------------------------------------------------------------- drivers
+def demo(rounds=18):
+    K = build()
+    for _ in range(rounds):
+        t0 = K.tries; K.step()
+        print(f"t={K.t:2d} gens={count(K,'alive')} rules={count(K,'rule'):2d} facts={len(K.U):4d} "
+              f"lt={count(K,'lt'):2d} lt2={count(K,'lt2'):2d} tries={K.tries-t0:4d} | " + "; ".join(K.events))
+    print("\nproof of lt(n[G0.0], n[G0.3]):")
+    proof(K, T("lt", T("sym", G0, Z), T("sym", G0, nat(3))))
+    print("\nstale generator commands left as plain theorems (their semantics was deleted):",
+          sorted(show(f) for f in K.h.get("gen", ())))
+    print("digest:", digest(K))
+
+def bench(rounds=30):
+    for semi in (True, False):
+        K = build(extra=False, semi=semi); t0 = time.time()
+        for _ in range(rounds): K.step()
+        print(f"{'semi-naive' if semi else 'naive     '}: rounds={rounds} gens={count(K,'alive')} "
+              f"facts={len(K.U)} lt={count(K,'lt')} match-attempts={K.tries} time={time.time()-t0:.2f}s")
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "demo"
+    if cmd == "demo": demo()
+    elif cmd == "bench": bench()
+    elif cmd == "digest":
+        K = build()
+        for _ in range(18): K.step()
+        print(digest(K))
